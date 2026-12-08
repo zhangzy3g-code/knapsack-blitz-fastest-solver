@@ -20,6 +20,24 @@ guard bit -- so a row update is a handful of C-speed bigint ops
 subsets heavier than the capacity while generating them and, while
 that pays, Pareto-prunes the partial subset lists as it goes; both
 halves end as Pareto frontiers and combine in a single sweep.
+
+Before any of that, two exact reductions try to shrink the case.
+Items sharing one weight are dominated by the heaviest-hitting of
+their class: at most cap // w of them can ever be taken, so only the
+top cap // w values of each weight class can appear in an optimum.
+And a Lagrangian (reduced-cost) fixing pass around the LP break item
+proves most items in or out: with lambda = v_b / w_b for the break
+item b, every feasible set S satisfies
+
+    w_b * value(S) <= w_b * min(cap, total weight)
+                      + sum_{i in S} (w_b * v_i - v_b * w_i),
+
+so an item whose reduced cost is large and positive belongs to every
+optimal solution, and one whose reduced cost is large and negative
+belongs to none, once the gap to a greedy lower bound is beaten.
+Only the unfixed core is solved, by the same engines; if the core is
+not clearly cheaper than the whole case, the case runs unreduced.
+Both reductions are exact: the optimum never changes.
 """
 
 import os
@@ -185,6 +203,204 @@ def _mitm(ws, vs, cap):
 _PACK_MAX_BITS = 1 << 25           # packed rows are at most ~4 MB ints
 
 
+def _estimate(n, eff, tv, tw):
+    """Rough cost of the cheapest engine for an n-item case, in
+    nanoseconds, calibrated on local benchmarks: list DP ~80 ns per
+    item-cell (three row passes); packed DP ~14 bigint ops per item,
+    ~0.21 ns per packed bit plus ~900 ns overhead; MITM ~350 ns per
+    generated subset element before pruning.  Returns (cost, kind)."""
+    cost_cap = n * eff
+    cost_val = n * tv
+    best = 80 * (cost_cap if cost_cap < cost_val else cost_val)
+    kind = "cap" if cost_cap <= cost_val else "val"
+    bits_cap = (eff + 1) * (tv.bit_length() + 2)
+    if bits_cap <= _PACK_MAX_BITS:
+        est = n * (bits_cap * 0.21 + 900)
+        if est < best:
+            best, kind = est, "cap_packed"
+    bits_val = (tv + 1) * (tw.bit_length() + 3)
+    if bits_val <= _PACK_MAX_BITS:
+        est = n * (bits_val * 0.21 + 900)
+        if est < best:
+            best, kind = est, "val_packed"
+    if n <= 30:
+        est = (1 << (n // 2 + 1)) * 350
+        if est < best:
+            best, kind = est, "mitm"
+    return best, kind
+
+
+def _dispatch(ws, vs, cap, tw, tv):
+    """Optimum of an already filtered case via the cheapest engine."""
+    n = len(ws)
+    if n == 0:
+        return 0
+    eff = cap if cap < tw else tw
+    _, kind = _estimate(n, eff, tv, tw)
+    if kind == "cap":
+        return _dp_cap(ws, vs, eff)
+    if kind == "val":
+        return _dp_val(ws, vs, cap, tv)
+    if kind == "cap_packed":
+        return _dp_cap_packed(ws, vs, eff, tv)
+    if kind == "val_packed":
+        return _dp_val_packed(ws, vs, cap, tv, tw)
+    return _mitm(ws, vs, cap)
+
+
+# -------------------------------------------------------------- reductions
+
+def _class_reduce(ws, vs, cap):
+    """Keep, per distinct weight w, only the cap // w largest values.
+
+    Exact: a feasible set holds at most cap // w items of weight w,
+    and swapping a kept-out item for an unused kept one of the same
+    weight never lowers the value, so some optimum survives.  Returns
+    the reduced (ws, vs), or None when the reduction is not clearly
+    worthwhile (few duplicates, or barely anything dropped)."""
+    groups = {}
+    for w, v in zip(ws, vs):
+        g = groups.get(w)
+        if g is None:
+            groups[w] = [v]
+        else:
+            g.append(v)
+    if len(groups) * 4 > len(ws):
+        return None                # weights barely repeat: no gain
+    nws = []
+    nvs = []
+    for w, g in groups.items():
+        k = cap // w
+        if len(g) > k:
+            g.sort(reverse=True)
+            del g[k:]
+        nws += [w] * len(g)
+        nvs += g
+    if len(nws) * 10 > len(ws) * 7:
+        return None                # dropped too little to pay off
+    return nws, nvs
+
+
+def _core_solve(ws, vs, cap, tw, tv):
+    """Lagrangian core reduction; returns the exact optimum of the
+    filtered case, or None to decline and let the caller dispatch the
+    whole case.
+
+    Items are sorted by decreasing efficiency (float keys -- the
+    fixing below is valid for any lambda and any feasible lower bound,
+    so the order only affects how much gets fixed, never correctness).
+    The break item b is the first that does not fit into the greedy
+    prefix; lambda = v_b / w_b.  With RC_i = w_b * v_i - v_b * w_i and
+    P the sum of the positive RC_i, every feasible S obeys
+
+        w_b * value(S) <= w_b * eff + sum_{i in S} RC_i
+                       <= w_b * eff + P          (eff = min(cap, tw))
+
+    so, writing LB for a greedy lower bound, an item with
+    RC_i >= w_b * eff + P - w_b * LB + 1 is in every optimal solution
+    (any solution without it scores at most LB - 1), and an item with
+    RC_i <= w_b * LB - 1 - w_b * eff - P is in none.  The thresholds
+    always satisfy hi >= 1 and lo <= -1 (the bound above with S an
+    optimal solution gives w_b * eff + P >= w_b * LB), so items with
+    RC_i = 0 are never fixed.  The unfixed core is solved exactly by
+    the usual dispatch; if its estimated cost plus the reduction's
+    own cost is not clearly below the whole case's, decline."""
+    n = len(ws)
+    if n < 16:
+        return None
+    eff = cap if cap < tw else tw
+    full_cost, _ = _estimate(n, eff, tv, tw)
+    if full_cost < 60000:
+        return None
+    effs = [v / w for w, v in zip(ws, vs)]
+    order = sorted(range(n), key=effs.__getitem__, reverse=True)
+
+    # Break item and prefix lower bound.
+    pw = 0
+    lb = 0
+    b = -1
+    for idx in order:
+        w = ws[idx]
+        if pw + w > cap:
+            b = idx
+            break
+        pw += w
+        lb += vs[idx]
+    if b < 0:
+        return None                # everything fits; caller handles it
+
+    # Greedy fill lower bound (skip what does not fit, keep going).
+    rem = cap
+    g = 0
+    for idx in order:
+        w = ws[idx]
+        if w <= rem:
+            rem -= w
+            g += vs[idx]
+    if g > lb:
+        lb = g
+    # Greedy fill with the break item forced in first.
+    wb = ws[b]
+    rem = cap - wb
+    g = vs[b]
+    for idx in order:
+        if idx == b:
+            continue
+        w = ws[idx]
+        if w <= rem:
+            rem -= w
+            g += vs[idx]
+    if g > lb:
+        lb = g
+
+    p = vs[b]
+    q = wb
+    rcs = [0] * n
+    P = 0
+    for i in range(n):
+        rc = q * vs[i] - p * ws[i]
+        rcs[i] = rc
+        if rc > 0:
+            P += rc
+    peff = p * eff
+    qlb = q * lb
+    hi = peff + P - qlb + 1        # fix in  iff RC_i >= hi
+    lo = qlb - 1 - peff - P        # fix out iff RC_i <= lo
+    cw = []
+    cv = []
+    fixed_v = 0
+    fixed_w = 0
+    for i in range(n):
+        rc = rcs[i]
+        if rc >= hi:
+            fixed_v += vs[i]
+            fixed_w += ws[i]
+        elif rc > lo:
+            cw.append(ws[i])
+            cv.append(vs[i])
+    cap2 = cap - fixed_w
+    if cap2 < 0:
+        return None                # cannot happen; defensive
+    cn = len(cw)
+    if cn == 0:
+        return fixed_v
+    ctw = 0
+    ctv = 0
+    for w, v in zip(cw, cv):
+        ctw += w
+        ctv += v
+    if ctw <= cap2:
+        return fixed_v + ctv
+    core_cost, _ = _estimate(cn, cap2 if cap2 < ctw else ctw, ctv, ctw)
+    # Reduction overhead: the sort plus a few linear passes, some with
+    # bigint multiplies; ~30 ns per sort comparison level, ~700 ns
+    # per item of passes.
+    overhead = n * (n.bit_length() * 30 + 700)
+    if overhead + core_cost >= 0.85 * full_cost:
+        return None
+    return fixed_v + _dispatch(cw, cv, cap2, ctw, ctv)
+
+
 def _solve(cap, flat):
     """flat is [w0, v0, w1, v1, ...] for one case; returns the optimum."""
     ws = []
@@ -207,42 +423,23 @@ def _solve(cap, flat):
         return base
     if tw <= cap:
         return base + tv
-    eff = cap if cap < tw else tw
 
-    # Rough cost model, in nanoseconds, calibrated on local benchmarks:
-    # list DP ~80 ns per item-cell (three row passes); packed DP ~14
-    # bigint ops per item, ~0.21 ns per packed bit plus ~900 ns overhead;
-    # MITM ~350 ns per generated subset element before pruning.
-    best = None
-    kind = ""
-    cost_cap = n * eff
-    cost_val = n * tv
-    est = 80 * (cost_cap if cost_cap < cost_val else cost_val)
-    best, kind = est, ("cap" if cost_cap <= cost_val else "val")
-    bits_cap = (eff + 1) * (tv.bit_length() + 2)
-    if bits_cap <= _PACK_MAX_BITS:
-        est = n * (bits_cap * 0.21 + 900)
-        if est < best:
-            best, kind = est, "cap_packed"
-    bits_val = (tv + 1) * (tw.bit_length() + 3)
-    if bits_val <= _PACK_MAX_BITS:
-        est = n * (bits_val * 0.21 + 900)
-        if est < best:
-            best, kind = est, "val_packed"
-    if n <= 30:
-        est = (1 << (n // 2 + 1)) * 350
-        if est < best:
-            best, kind = est, "mitm"
+    if n >= 1000 and cap <= 100000:
+        reduced = _class_reduce(ws, vs, cap)
+        if reduced is not None:
+            ws, vs = reduced
+            tw = 0
+            tv = 0
+            for w, v in zip(ws, vs):
+                tw += w
+                tv += v
+            if tw <= cap:
+                return base + tv
 
-    if kind == "cap":
-        return base + _dp_cap(ws, vs, eff)
-    if kind == "val":
-        return base + _dp_val(ws, vs, cap, tv)
-    if kind == "cap_packed":
-        return base + _dp_cap_packed(ws, vs, eff, tv)
-    if kind == "val_packed":
-        return base + _dp_val_packed(ws, vs, cap, tv, tw)
-    return base + _mitm(ws, vs, cap)
+    core = _core_solve(ws, vs, cap, tw, tv)
+    if core is not None:
+        return base + core
+    return base + _dispatch(ws, vs, cap, tw, tv)
 
 
 def main():
