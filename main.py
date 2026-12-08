@@ -16,10 +16,14 @@ updates a whole row per item with two slice passes (a C-speed map/add,
 then a compare comprehension).  The packed engine stores the whole DP
 row in a single Python int -- one fixed-width field per cell, plus a
 guard bit -- so a row update is a handful of C-speed bigint ops
-(shift, add, and a SWAR per-cell max/min).  Meet in the middle prunes
-subsets heavier than the capacity while generating them and, while
-that pays, Pareto-prunes the partial subset lists as it goes; both
-halves end as Pareto frontiers and combine in a single sweep.
+(shift, add, and a SWAR per-cell max/min).  Meet in the middle carries
+subsets as packed ints and, while that pays, Pareto-prunes the
+partial subset lists as it goes; both halves end as Pareto
+frontiers and combine in a single sweep.  Before it runs, an exact
+branch and bound over the efficiency order gets a node budget --
+the strongly correlated cases that resist every reduction are
+usually decided there in a few thousand nodes -- and meet in the
+middle only runs if the budget runs out.
 
 Before any of that, two exact reductions try to shrink the case.
 Items sharing one weight are dominated by the heaviest-hitting of
@@ -41,6 +45,8 @@ Both reductions are exact: the optimum never changes.
 """
 
 import os
+from bisect import bisect_right
+from heapq import nlargest
 from itertools import repeat
 from operator import add
 
@@ -84,13 +90,28 @@ def _repunit(cells, B):
     return ((1 << (B * cells)) - 1) // ((1 << B) - 1)
 
 
+_PACK_CACHE = {}
+
+
+def _pack_setup(cells, B):
+    """(repunit, guard pattern, full mask) for a packed row shape;
+    cached, since batches of small cases share shapes and the setup
+    (a bigint division for the repunit) costs as much as an item
+    update or two."""
+    key = (cells, B)
+    hit = _PACK_CACHE.get(key)
+    if hit is None:
+        P = _repunit(cells, B)
+        hit = (P, P << (B - 1), (1 << (B * cells)) - 1)
+        _PACK_CACHE[key] = hit
+    return hit
+
+
 def _dp_cap_packed(ws, vs, eff, tv):
     """Max value with total weight at most eff (packed engine)."""
     cells = eff + 1
     B = tv.bit_length() + 2        # cell sums stay < 2^(B-1): max is 2*tv
-    P = _repunit(cells, B)
-    G = P << (B - 1)
-    mask = (1 << (B * cells)) - 1
+    P, G, mask = _pack_setup(cells, B)
     sh = B - 1
     dp = 0
     for w, v in zip(ws, vs):
@@ -106,9 +127,7 @@ def _dp_val_packed(ws, vs, cap, tv, tw):
     cells = tv + 1
     B = tw.bit_length() + 3        # INF + w stays < 2^(B-1)
     INF = 1 << (tw.bit_length() + 1)
-    P = _repunit(cells, B)
-    G = P << (B - 1)
-    mask = (1 << (B * cells)) - 1
+    P, G, mask = _pack_setup(cells, B)
     sh = B - 1
     infp = INF * P
     dp = infp - INF                # cell 0 = 0, the rest INF
@@ -134,13 +153,49 @@ def _dp_val_packed(ws, vs, cap, tv, tw):
 
 # ------------------------------------------------------------------ MITM
 
-def _pareto(sw, sv):
-    """Pareto frontier of parallel weight/value lists: weights
-    ascending, values strictly increasing."""
+def _frontier_packed(ws, vs, cap, sh):
+    """Pareto frontier of the subset sums of (ws, vs) with weight at
+    most cap, as parallel (weights, values) lists, weights ascending
+    and values strictly increasing.  Subsets are carried as single
+    packed ints (weight << sh | value; every subset value sum is at
+    most the case total, so the fields never overlap and the int
+    order is the lexicographic (weight, value) order).  Generation
+    doubles the raw list; while that pays, the list is Pareto-pruned
+    in place (sort + dominance scan) -- a dominated subset can be
+    dropped because every completion of it is dominated by the same
+    completion of its dominator.  If a prune barely shrinks the list
+    (densely correlated items), pruning stops and generation runs raw
+    to the final sort + scan."""
+    mask = (1 << sh) - 1
+    sw = [0]
+    prune = True
+    for w, v in zip(ws, vs):
+        d = (w << sh) | v
+        sw += [x + d for x in sw]
+        if prune and len(sw) >= 8192:
+            sw.sort()
+            kept = []
+            best = -1
+            for x in sw:
+                if (x >> sh) > cap:
+                    break
+                vv = x & mask
+                if vv > best:
+                    kept.append(x)
+                    best = vv
+            if len(kept) * 4 <= len(sw) * 3:
+                sw = kept
+            else:
+                prune = False
+    sw.sort()
     pw = []
     pv = []
     best = -1
-    for w, v in sorted(zip(sw, sv)):
+    for x in sw:
+        w = x >> sh
+        if w > cap:
+            break
+        v = x & mask
         if v > best:
             pw.append(w)
             pv.append(v)
@@ -148,42 +203,19 @@ def _pareto(sw, sv):
     return pw, pv
 
 
-def _frontier(ws, vs, cap):
-    """Pareto frontier of the subset sums of (ws, vs) with weight at
-    most cap.  Subsets heavier than cap are pruned while generating
-    (weights are positive, so their supersets are heavier still).
-    While it pays -- the pruned list is much shorter than the raw one
-    -- the partial lists are Pareto-pruned as they grow, which keeps
-    generation near frontier size instead of 2^k; if a prune barely
-    shrinks the list (densely correlated items), pruning stops and
-    generation runs raw to the final prune."""
-    sw = [0]
-    sv = [0]
-    prune = True
-    for w, v in zip(ws, vs):
-        lim = cap - w
-        ew = [x + w for x in sw if x <= lim]
-        ev = [y + v for x, y in zip(sw, sv) if x <= lim]
-        sw += ew
-        sv += ev
-        if prune and len(sw) >= 1024:
-            pw, pv = _pareto(sw, sv)
-            if len(pw) * 4 <= len(sw) * 3:
-                sw, sv = pw, pv
-            else:
-                prune = False
-    return _pareto(sw, sv)
-
-
 def _mitm(ws, vs, cap):
-    """Meet in the middle; exact for n <= 30 or so. Both halves are
+    """Meet in the middle; exact for n <= 30 or so.  Both halves are
     pruned to their Pareto frontiers, then combined in one sweep:
     as the first half's weight grows, the room left shrinks, so the
     best partner in the second half only moves backwards."""
     n = len(ws)
     half = n // 2
-    aw, av = _frontier(ws[:half], vs[:half], cap)
-    bw, bv = _frontier(ws[half:], vs[half:], cap)
+    tv = 0
+    for v in vs:
+        tv += v
+    sh = tv.bit_length() or 1
+    aw, av = _frontier_packed(ws[:half], vs[:half], cap, sh)
+    bw, bv = _frontier_packed(ws[half:], vs[half:], cap, sh)
     ans = 0
     j = len(bw) - 1
     for i in range(len(aw)):
@@ -196,6 +228,84 @@ def _mitm(ws, vs, cap):
         if t > ans:
             ans = t
     return ans
+
+
+# ------------------------------------------------------------------- BnB
+
+def _bnb(ws, vs, cap, budget):
+    """Exact branch and bound over the efficiency order; returns the
+    optimum, or None if the node budget runs out first (the caller
+    then falls back to meet in the middle).
+
+    Items are sorted by decreasing efficiency.  The sort starts from
+    float keys and is then made exact by insertion passes with
+    cross-multiplied comparisons, so the order is the true LP order.
+    With prefix sums in that order, the fractional fill of the
+    undecided tail is the subproblem's LP optimum, and its floor is
+    a rigorous upper bound on the integer optimum (the optimum is an
+    integer no larger than the LP value), so a node whose floored
+    bound does not beat the incumbent is pruned exactly.  The search
+    is depth-first, include branch first, seeded with the greedy
+    fill; strongly correlated cases -- the ones the Lagrangian
+    fixing cannot shrink, because their LP gap dwarfs every reduced
+    cost -- are decided here in a few thousand nodes."""
+    n = len(ws)
+    order = sorted(range(n), key=lambda i: vs[i] / ws[i], reverse=True)
+    # exact-order fix-up: insertion passes with exact comparisons
+    for i in range(1, n):
+        j = i
+        oj = order[j]
+        vj = vs[oj]
+        wj = ws[oj]
+        while j > 0:
+            op = order[j - 1]
+            if vj * ws[op] > vs[op] * wj:
+                order[j] = op
+                j -= 1
+            else:
+                break
+        order[j] = oj
+    W = [ws[i] for i in order]
+    V = [vs[i] for i in order]
+    pw = [0] * (n + 1)
+    pv = [0] * (n + 1)
+    for i in range(n):
+        pw[i + 1] = pw[i] + W[i]
+        pv[i + 1] = pv[i] + V[i]
+    best = 0
+    rem = cap
+    for i in range(n):
+        if W[i] <= rem:
+            rem -= W[i]
+            best += V[i]
+    nodes = 0
+    stack = [(0, cap, 0)]
+    pop = stack.pop
+    push = stack.append
+    br = bisect_right
+    while stack:
+        i, rem, val = pop()
+        if val > best:
+            best = val
+        if i >= n:
+            continue
+        nodes += 1
+        if nodes > budget:
+            return None
+        base = pw[i]
+        j = br(pw, base + rem, i, n + 1) - 1
+        bound = val + (pv[j] - pv[i])
+        if j < n:
+            left = rem - (pw[j] - base)
+            if left:
+                bound += (left * V[j]) // W[j]
+        if bound <= best:
+            continue
+        push((i + 1, rem, val))
+        w = W[i]
+        if w <= rem:
+            push((i + 1, rem - w, val + V[i]))
+    return best
 
 
 # --------------------------------------------------------------- dispatch
@@ -245,6 +355,9 @@ def _dispatch(ws, vs, cap, tw, tv):
         return _dp_cap_packed(ws, vs, eff, tv)
     if kind == "val_packed":
         return _dp_val_packed(ws, vs, cap, tv, tw)
+    ans = _bnb(ws, vs, cap, 60000)
+    if ans is not None:
+        return ans
     return _mitm(ws, vs, cap)
 
 
@@ -258,22 +371,44 @@ def _class_reduce(ws, vs, cap):
     weight never lowers the value, so some optimum survives.  Returns
     the reduced (ws, vs), or None when the reduction is not clearly
     worthwhile (few duplicates, or barely anything dropped)."""
-    groups = {}
-    for w, v in zip(ws, vs):
-        g = groups.get(w)
-        if g is None:
-            groups[w] = [v]
-        else:
-            g.append(v)
-    if len(groups) * 4 > len(ws):
-        return None                # weights barely repeat: no gain
+    if cap <= 8192:
+        # Counting slots beat a dict of lists when weights are small:
+        # one index + append per item, no hashing.
+        slots = [None] * (cap + 1)
+        distinct = 0
+        for w, v in zip(ws, vs):
+            g = slots[w]
+            if g is None:
+                slots[w] = [v]
+                distinct += 1
+            else:
+                g.append(v)
+        if distinct * 4 > len(ws):
+            return None            # weights barely repeat: no gain
+        grouped = ((w, g) for w, g in enumerate(slots) if g is not None)
+    else:
+        groups = {}
+        for w, v in zip(ws, vs):
+            g = groups.get(w)
+            if g is None:
+                groups[w] = [v]
+            else:
+                g.append(v)
+        if len(groups) * 4 > len(ws):
+            return None            # weights barely repeat: no gain
+        grouped = groups.items()
     nws = []
     nvs = []
-    for w, g in groups.items():
+    for w, g in grouped:
         k = cap // w
         if len(g) > k:
-            g.sort(reverse=True)
-            del g[k:]
+            if k == 1:
+                g = [max(g)]
+            elif k * 4 < len(g):
+                g = nlargest(k, g)
+            else:
+                g.sort(reverse=True)
+                del g[k:]
         nws += [w] * len(g)
         nvs += g
     if len(nws) * 10 > len(ws) * 7:
@@ -403,19 +538,27 @@ def _core_solve(ws, vs, cap, tw, tv):
 
 def _solve(cap, flat):
     """flat is [w0, v0, w1, v1, ...] for one case; returns the optimum."""
+    if len(flat) >= 10000 and cap >= 1 << 50:
+        # Huge-capacity batch: if everything fits, the filter below
+        # would only confirm it; the slice sums settle it directly.
+        # (Any nonpositive value sends us to the general path.)
+        if sum(flat[0::2]) <= cap and min(flat[1::2]) > 0:
+            return sum(flat[1::2])
     ws = []
     vs = []
     tw = 0
     tv = 0
     base = 0
+    wa = ws.append
+    va = vs.append
     for w, v in zip(flat[0::2], flat[1::2]):
         if v <= 0 or w > cap:
             continue
         if w == 0:
             base += v
             continue
-        ws.append(w)
-        vs.append(v)
+        wa(w)
+        va(v)
         tw += w
         tv += v
     n = len(ws)
@@ -435,6 +578,14 @@ def _solve(cap, flat):
                 tv += v
             if tw <= cap:
                 return base + tv
+
+    if n <= 16:
+        # Tiny grid: the packed capacity DP is always the cheapest
+        # engine here (the cost model agrees throughout this box);
+        # skip the reduction and dispatch layers entirely.
+        eff = cap if cap < tw else tw
+        if eff <= 256 and eff <= tv and tv <= 16384:
+            return base + _dp_cap_packed(ws, vs, eff, tv)
 
     core = _core_solve(ws, vs, cap, tw, tv)
     if core is not None:
