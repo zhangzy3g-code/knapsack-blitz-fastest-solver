@@ -355,9 +355,29 @@ def _dispatch(ws, vs, cap, tw, tv):
         return _dp_cap_packed(ws, vs, eff, tv)
     if kind == "val_packed":
         return _dp_val_packed(ws, vs, cap, tv, tw)
-    ans = _bnb(ws, vs, cap, 60000)
-    if ans is not None:
-        return ans
+    # BnB race, bounded (v6.1 diagnosis 2026-12-09): the race is only
+    # worth its worst case when meet-in-the-middle itself is expensive,
+    # and only when the efficiencies spread enough for the LP bound to
+    # prune.  A flat 60,000-node budget wastes ~43 ms on the low-spread
+    # cases where the bound cannot prune at all (measured: ~31% of
+    # strong-correlation cases exhaust it, and the race then costs up to
+    # 35x the MITM it was meant to replace).  So the budget is the MITM
+    # estimate itself in node units (~720 ns/node), and the race is
+    # skipped outright when the relative efficiency spread is under
+    # 1e-3 (exhaustion is near-certain there: 100% at spread <=1e-4,
+    # 93% at ~1e-4..1e-3, 20% at ~1e-3..1e-2, 0% above 1e-2).
+    mitm_est = (1 << (n // 2 + 1)) * 350
+    budget = mitm_est // 720
+    if budget > 60000:
+        budget = 60000
+    if budget > 0:
+        effs = [v / w for w, v in zip(ws, vs)]
+        mx = max(effs)
+        mn = min(effs)
+        if mx <= 0 or (mx - mn) / mx >= 1e-3:
+            ans = _bnb(ws, vs, cap, budget)
+            if ans is not None:
+                return ans
     return _mitm(ws, vs, cap)
 
 
